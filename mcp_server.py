@@ -338,6 +338,32 @@ TOOLS = [
             },
             "required": ["name", "symbol"]
         }
+    },
+    {
+        "name": "get_oracle_price",
+        "description": "Reads real-time XAU/USD (Gold) or XAG/USD (Silver) price from the PreciousMetalsOracle adapter, Chainlink feed, or Pyth feed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Asset pair or alias (XAU/USD, GOLD, cGOLD, XAG/USD, SILVER, cSILVER).", "default": "XAU/USD"},
+                "oracle_address": {"type": "string", "description": "Optional: PreciousMetalsOracle contract address override."}
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "get_trust_reserve_valuation",
+        "description": "Calculates the live USD valuation of a Community Trust's tokenized gold/silver reserves using oracle prices.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trust_address": {"type": "string", "description": "CommunityTrust contract address."},
+                "gold_token": {"type": "string", "description": "Optional: cGOLD ERC-20 address override."},
+                "silver_token": {"type": "string", "description": "Optional: cSILVER ERC-20 address override."},
+                "oracle_address": {"type": "string", "description": "Optional: PreciousMetalsOracle contract address override."}
+            },
+            "required": ["trust_address"]
+        }
     }
 ]
 
@@ -557,6 +583,22 @@ async def dispatch_tool(name, arguments):
         a_name = arguments["name"]
         a_sym = arguments["symbol"]
         res = await helper.deploy_mock_asset(a_name, a_sym)
+        return json.dumps(res, indent=2)
+
+    elif name == "get_oracle_price":
+        sym = arguments.get("symbol", "XAU/USD")
+        oracle_addr = arguments.get("oracle_address")
+        res = await helper.get_oracle_price(sym, oracle_address=oracle_addr)
+        return json.dumps(res, indent=2)
+
+    elif name == "get_trust_reserve_valuation":
+        t_addr = arguments["trust_address"]
+        res = await helper.get_trust_reserve_valuation(
+            t_addr,
+            gold_token=arguments.get("gold_token"),
+            silver_token=arguments.get("silver_token"),
+            oracle_address=arguments.get("oracle_address")
+        )
         return json.dumps(res, indent=2)
 
     else:

@@ -131,6 +131,46 @@ async def main():
     user_gold = await helper.query_contract(gold_address, "balanceOf", [account.address], "MockAsset")
     print(f"User cGOLD Balance: {user_gold / 10**18} cGOLD")
 
+    # 9. Oracle-backed live gold/silver pricing & trust reserve valuation
+    print("\n9. Deploying PreciousMetalsOracle & verifying XAU/USD and XAG/USD prices...")
+    import json
+    async def deploy_artifact(artifact_name, *ctor_args):
+        path = os.path.join(os.path.dirname(__file__), f"{artifact_name}.json")
+        with open(path, "r") as f:
+            art = json.load(f)
+        c = helper.w3.eth.contract(abi=art["abi"], bytecode=art["bytecode"])
+        ctor = c.constructor(*ctor_args)
+        tx = ctor.build_transaction({
+            'from': account.address,
+            'nonce': helper.w3.eth.get_transaction_count(account.address),
+            'gasPrice': int(helper.w3.eth.gas_price * 1.1),
+            'gas': int(ctor.estimate_gas({'from': account.address}) * 1.25),
+            'chainId': helper.w3.eth.chain_id
+        })
+        tx_hash = await helper.sign_and_send_transaction(tx)
+        await helper.wait_for_confirmation(tx_hash)
+        return helper.w3.eth.get_transaction_receipt(tx_hash).contractAddress
+
+    # $3,596.94/oz gold and $41.00/oz silver (Chainlink 8-decimal format)
+    gold_feed = await deploy_artifact("MockPriceFeed", 359694000000, 8, "XAU / USD")
+    silver_feed = await deploy_artifact("MockPriceFeed", 4100000000, 8, "XAG / USD")
+    oracle_address = await deploy_artifact("PreciousMetalsOracle", "0x0000000000000000000000000000000000000000", 3600)
+    await helper.configure_precious_metals_oracle(oracle_address, xau_feed=gold_feed, xag_feed=silver_feed)
+
+    gold_price = await helper.get_oracle_price("XAU/USD", oracle_address=oracle_address)
+    silver_price = await helper.get_oracle_price("XAG/USD", oracle_address=oracle_address)
+    assert gold_price["price"] == 3596.94 and gold_price["source"] == "chainlink"
+    assert silver_price["price"] == 41.0 and silver_price["source"] == "chainlink"
+    print(f"✅ XAU/USD: ${gold_price['price']} | XAG/USD: ${silver_price['price']} ({gold_price['source']})")
+
+    valuation = await helper.get_trust_reserve_valuation(
+        trust_address, gold_token=gold_address, oracle_address=oracle_address
+    )
+    expected_gold_usd = round((gold_bal / 10**18) * 3596.94, 2)
+    assert valuation["gold"]["usd_value"] == expected_gold_usd
+    assert valuation["total_usd_value"] == expected_gold_usd
+    print(f"✅ Live Trust Reserve Valuation: ${valuation['total_usd_value']} USD ({valuation['gold']['ounces']} cGOLD)")
+
     print("\n==============================================")
     print("🎉 All Community Trust End-to-End Tests Passed!")
     print("==============================================")

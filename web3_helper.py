@@ -7,7 +7,58 @@ import time
 import asyncio
 from web3 import Web3
 from eth_account import Account
-from constants import NETWORKS, DEFAULT_NETWORK, TICKER_MAPPINGS, PREPACKAGED_ABIS
+from constants import (
+    NETWORKS, DEFAULT_NETWORK, TICKER_MAPPINGS, PREPACKAGED_ABIS,
+    ORACLE_CONFIG, ORACLE_SYMBOL_ALIASES, PRECIOUS_METALS
+)
+
+
+# --- Pure precious-metals oracle helpers (shared by backend helpers and tests) ---
+
+def normalize_oracle_symbol(symbol):
+    """Resolves GOLD/cGOLD/XAU and SILVER/cSILVER/XAG aliases to canonical pair symbols."""
+    key = str(symbol).strip().upper()
+    if key not in ORACLE_SYMBOL_ALIASES:
+        raise ValueError(f"Unsupported oracle asset '{symbol}'. Expected XAU/USD (Gold) or XAG/USD (Silver).")
+    return ORACLE_SYMBOL_ALIASES[key]
+
+
+def scale_price_to_usd18(raw_price, decimals=18):
+    """Normalizes a fixed-point oracle answer (e.g. Chainlink 8 decimals) to 18 decimals."""
+    raw_price = int(raw_price)
+    if raw_price <= 0:
+        raise ValueError("Oracle price must be positive")
+    decimals = int(decimals)
+    if decimals <= 18:
+        return raw_price * (10 ** (18 - decimals))
+    return raw_price // (10 ** (decimals - 18))
+
+
+def scale_pyth_price_to_usd18(price, expo):
+    """Normalizes a Pyth {price * 10^expo} quote to 18 decimals."""
+    price = int(price)
+    expo = int(expo)
+    if price <= 0:
+        raise ValueError("Pyth price must be positive")
+    if expo < -18 or expo > 18:
+        raise ValueError(f"Unsupported Pyth exponent: {expo}")
+    if expo >= -18:
+        return price * (10 ** (18 + expo))
+    scaled = price // (10 ** (-18 - expo))
+    if scaled <= 0:
+        raise ValueError("Pyth price underflow at 18 decimals")
+    return scaled
+
+
+def compute_reserve_valuation_usd(gold_ounces, silver_ounces, gold_price, silver_price):
+    """Computes USD valuation of tokenized gold/silver reserves at given spot prices."""
+    gold_usd = float(gold_ounces) * float(gold_price)
+    silver_usd = float(silver_ounces) * float(silver_price)
+    return {
+        "gold_usd": round(gold_usd, 2),
+        "silver_usd": round(silver_usd, 2),
+        "total_usd": round(gold_usd + silver_usd, 2)
+    }
 from abi_manager import get_abi
 
 # Load .env file manually to support zero-dependency environments
@@ -707,11 +758,12 @@ class Web3Helper:
         nonce = self.w3.eth.get_transaction_count(account.address)
         gas_price = int(self.w3.eth.gas_price * 1.1)
         
+        gas_estimate = ContractFactory.constructor().estimate_gas({'from': account.address})
         construct_tx = ContractFactory.constructor().build_transaction({
             'from': account.address,
             'nonce': nonce,
             'gasPrice': gas_price,
-            'gas': 3000000,
+            'gas': int(gas_estimate * 1.2),
             'chainId': self.network_config["chain_id"]
         })
         
@@ -927,6 +979,238 @@ class Web3Helper:
             "status": "FAILED",
             "tx_hash": tx_hash
         }
+
+    # --- Precious metals oracle (XAU/USD Gold, XAG/USD Silver) ---
+
+    @staticmethod
+    def _asset_bytes32(canonical_symbol):
+        """Encodes canonical asset pair string as bytes32 for oracle adapter calls."""
+        return canonical_symbol.encode("utf-8").ljust(32, b"\x00")
+
+    def get_oracle_runtime_config(self):
+        """Merges network oracle defaults with environment overrides."""
+        net_cfg = ORACLE_CONFIG.get(self.active_network_name, ORACLE_CONFIG["robinhood-mainnet"])
+        def env_or(key, default):
+            val = os.getenv(key)
+            return val if val else default
+
+        return {
+            "oracle_address": env_or("PRICE_ORACLE_ADDRESS", None),
+            "chainlink": {
+                "XAU/USD": env_or("XAU_USD_FEED", net_cfg["chainlink"].get("XAU/USD")),
+                "XAG/USD": env_or("XAG_USD_FEED", net_cfg["chainlink"].get("XAG/USD"))
+            },
+            "pyth": env_or("PYTH_ADDRESS", net_cfg.get("pyth")),
+            "pyth_price_ids": dict(net_cfg["pyth_price_ids"]),
+            "max_staleness": int(env_or("ORACLE_MAX_STALENESS", net_cfg["max_staleness"])),
+            "reserve_tokens": {
+                "XAU/USD": env_or("CGOLD_ADDRESS", net_cfg["reserve_tokens"].get("XAU/USD")),
+                "XAG/USD": env_or("CSILVER_ADDRESS", net_cfg["reserve_tokens"].get("XAG/USD"))
+            }
+        }
+
+    async def get_oracle_price(self, symbol="XAU/USD", oracle_address=None):
+        """Reads live XAU/USD or XAG/USD price via PreciousMetalsOracle, Chainlink, or Pyth."""
+        if not self.w3.is_connected():
+            self.connect()
+
+        canonical = normalize_oracle_symbol(symbol)
+        cfg = self.get_oracle_runtime_config()
+        oracle_addr = oracle_address or cfg["oracle_address"]
+        source = "unknown"
+        updated_at = 0
+
+        if oracle_addr:
+            oracle_addr = Web3.to_checksum_address(oracle_addr)
+            contract = self.w3.eth.contract(address=oracle_addr, abi=PREPACKAGED_ABIS["PreciousMetalsOracle"])
+            price_18, updated_at, source_code = contract.functions.getPriceUsd18(
+                self._asset_bytes32(canonical)
+            ).call()
+            price_usd_18 = int(price_18)
+            if price_usd_18 <= 0:
+                raise ValueError(f"Oracle returned a non-positive price for {canonical}")
+            source = {1: "chainlink", 2: "pyth"}.get(int(source_code), "unknown")
+        elif cfg["chainlink"].get(canonical):
+            feed_addr = Web3.to_checksum_address(cfg["chainlink"][canonical])
+            feed = self.w3.eth.contract(address=feed_addr, abi=PREPACKAGED_ABIS["ChainlinkAggregator"])
+            round_data = feed.functions.latestRoundData().call()
+            feed_decimals = feed.functions.decimals().call()
+            price_usd_18 = scale_price_to_usd18(round_data[1], feed_decimals)
+            updated_at = int(round_data[3])
+            source = "chainlink"
+            oracle_addr = feed_addr
+        elif cfg["pyth"] and cfg["pyth_price_ids"].get(canonical):
+            pyth_addr = Web3.to_checksum_address(cfg["pyth"])
+            pyth = self.w3.eth.contract(address=pyth_addr, abi=PREPACKAGED_ABIS["PythIPyth"])
+            price_id = bytes.fromhex(cfg["pyth_price_ids"][canonical].removeprefix("0x"))
+            raw_price, _conf, expo, publish_time = pyth.functions.getPriceUnsafe(price_id).call()
+            price_usd_18 = scale_pyth_price_to_usd18(raw_price, expo)
+            updated_at = int(publish_time)
+            source = "pyth"
+            oracle_addr = pyth_addr
+        else:
+            raise ValueError(
+                f"No oracle feed configured for {canonical}. Deploy PreciousMetalsOracle and set "
+                "PRICE_ORACLE_ADDRESS, or configure XAU_USD_FEED / XAG_USD_FEED / PYTH_ADDRESS."
+            )
+
+        price = price_usd_18 / (10 ** 18)
+        stale = updated_at <= 0 or (int(time.time()) - updated_at) > cfg["max_staleness"]
+        return {
+            "symbol": canonical,
+            "name": PRECIOUS_METALS[canonical]["name"],
+            "price": round(price, 6),
+            "price_usd_18": price_usd_18,
+            "updated_at": updated_at,
+            "source": source,
+            "stale": stale,
+            "max_staleness": cfg["max_staleness"],
+            "network": self.active_network_name,
+            "oracle_address": oracle_addr
+        }
+
+    async def get_trust_reserve_valuation(self, trust_address, gold_token=None, silver_token=None, oracle_address=None):
+        """Calculates the live USD valuation of a Community Trust's gold/silver reserves."""
+        if not self.w3.is_connected():
+            self.connect()
+
+        trust_address = Web3.to_checksum_address(trust_address)
+        cfg = self.get_oracle_runtime_config()
+        tokens = {
+            "XAU/USD": gold_token or cfg["reserve_tokens"].get("XAU/USD"),
+            "XAG/USD": silver_token or cfg["reserve_tokens"].get("XAG/USD")
+        }
+        prices = {}
+        valuation = {}
+        total_usd = 0.0
+
+        for canonical in ("XAU/USD", "XAG/USD"):
+            price_info = await self.get_oracle_price(canonical, oracle_address=oracle_address)
+            prices[canonical] = price_info
+            token_addr = tokens[canonical]
+            amount_oz = 0.0
+            raw_balance = 0
+            decimals = 18
+            if token_addr:
+                token_addr = Web3.to_checksum_address(token_addr)
+                contract = self.w3.eth.contract(address=token_addr, abi=PREPACKAGED_ABIS["ERC20"])
+                raw_balance = contract.functions.balanceOf(trust_address).call()
+                decimals = contract.functions.decimals().call()
+                amount_oz = raw_balance / (10 ** decimals)
+            usd_value = round(amount_oz * price_info["price"], 2)
+            total_usd += usd_value
+            valuation["gold" if canonical == "XAU/USD" else "silver"] = {
+                "symbol": canonical,
+                "token_symbol": PRECIOUS_METALS[canonical]["token_symbol"],
+                "token_address": token_addr,
+                "raw_balance": raw_balance,
+                "decimals": decimals,
+                "ounces": round(amount_oz, 8),
+                "price_usd": price_info["price"],
+                "usd_value": usd_value,
+                "updated_at": price_info["updated_at"],
+                "source": price_info["source"],
+                "stale": price_info["stale"]
+            }
+
+        return {
+            "trust_address": trust_address,
+            "network": self.active_network_name,
+            "oracle_address": oracle_address or cfg["oracle_address"],
+            "gold": valuation["gold"],
+            "silver": valuation["silver"],
+            "prices": prices,
+            "total_usd_value": round(total_usd, 2),
+            "any_stale": any(p["stale"] for p in prices.values()),
+            "updated_at": max(p["updated_at"] for p in prices.values())
+        }
+
+    async def get_onchain_reserve_valuation(self, trust_address, oracle_address, gold_token, silver_token):
+        """Cross-checks reserve valuation using PreciousMetalsOracle.getReserveValuationUsd on-chain."""
+        if not self.w3.is_connected():
+            self.connect()
+
+        oracle_address = Web3.to_checksum_address(oracle_address)
+        contract = self.w3.eth.contract(address=oracle_address, abi=PREPACKAGED_ABIS["PreciousMetalsOracle"])
+        result = contract.functions.getReserveValuationUsd(
+            Web3.to_checksum_address(trust_address),
+            Web3.to_checksum_address(gold_token),
+            Web3.to_checksum_address(silver_token)
+        ).call()
+        return {
+            "gold_ounces": result[0] / (10 ** 18),
+            "silver_ounces": result[1] / (10 ** 18),
+            "gold_usd": result[2] / (10 ** 18),
+            "silver_usd": result[3] / (10 ** 18),
+            "total_usd": result[4] / (10 ** 18),
+            "gold_updated_at": result[5],
+            "silver_updated_at": result[6]
+        }
+
+    async def deploy_precious_metals_oracle(self, pyth_address=None, max_staleness=3600):
+        """Deploys the PreciousMetalsOracle pricing adapter from compiled JSON artifact."""
+        import json
+        json_path = os.path.join(os.path.dirname(__file__), "PreciousMetalsOracle.json")
+        if not os.path.exists(json_path):
+            raise FileNotFoundError("PreciousMetalsOracle.json not found. Run compileTrust.cjs first.")
+
+        with open(json_path, "r") as f:
+            artifact = json.load(f)
+
+        ContractFactory = self.w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"])
+        account = self.get_account()
+        pyth_address = Web3.to_checksum_address(pyth_address) if pyth_address else "0x0000000000000000000000000000000000000000"
+        constructor_args = (pyth_address, int(max_staleness))
+
+        construct_tx = ContractFactory.constructor(*constructor_args).build_transaction({
+            'from': account.address,
+            'nonce': self.w3.eth.get_transaction_count(account.address),
+            'gasPrice': int(self.w3.eth.gas_price * 1.1),
+            'gas': int(ContractFactory.constructor(*constructor_args).estimate_gas({'from': account.address}) * 1.2),
+            'chainId': self.network_config["chain_id"]
+        })
+        tx_hash = await self.sign_and_send_transaction(construct_tx)
+        receipt = await self.wait_for_confirmation(tx_hash)
+        if receipt.get("status") == "SUCCESS":
+            contract_address = self.w3.eth.get_transaction_receipt(tx_hash).contractAddress
+            os.environ["PRICE_ORACLE_ADDRESS"] = contract_address
+            return {"status": "SUCCESS", "contract_address": contract_address, "tx_hash": tx_hash}
+        return {"status": "FAILED", "tx_hash": tx_hash}
+
+    async def configure_precious_metals_oracle(
+        self, oracle_address, xau_feed=None, xag_feed=None, pyth_address=None, use_pyth=False
+    ):
+        """Configures Chainlink feeds (or Pyth price IDs) on a deployed PreciousMetalsOracle."""
+        oracle_address = Web3.to_checksum_address(oracle_address)
+        receipts = {}
+
+        if pyth_address:
+            tx = await self.estimate_and_build_tx(
+                oracle_address, "setPythAddress", [Web3.to_checksum_address(pyth_address)],
+                "PreciousMetalsOracle"
+            )
+            tx_hash = await self.sign_and_send_transaction(tx)
+            receipts["setPythAddress"] = await self.wait_for_confirmation(tx_hash)
+
+        for canonical, feed_address, env_id in (
+            ("XAU/USD", xau_feed, "PYTH_XAU_USD_PRICE_ID"),
+            ("XAG/USD", xag_feed, "PYTH_XAG_USD_PRICE_ID")
+        ):
+            asset = self._asset_bytes32(canonical)
+            if use_pyth:
+                price_id = os.getenv(env_id) or ORACLE_CONFIG[self.active_network_name]["pyth_price_ids"][canonical]
+                args = [asset, bytes.fromhex(price_id.removeprefix("0x"))]
+                func = "setPythFeed"
+            elif feed_address:
+                args = [asset, Web3.to_checksum_address(feed_address)]
+                func = "setChainlinkFeed"
+            else:
+                continue
+            tx = await self.estimate_and_build_tx(oracle_address, func, args, "PreciousMetalsOracle")
+            tx_hash = await self.sign_and_send_transaction(tx)
+            receipts[func + ":" + canonical] = await self.wait_for_confirmation(tx_hash)
+
+        return receipts
 
 
 
