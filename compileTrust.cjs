@@ -1,32 +1,35 @@
 // compileTrust.cjs
-// Node.js script to compile CommunityTrust.sol and MockAsset.sol using the native JS Solidity compiler
+// Node.js script to compile CommunityTrust.sol and supporting contracts using the native JS Solidity compiler
 
 const path = require('path');
 const fs = require('fs');
 const solc = require('solc');
 
-const trustPath = path.resolve(__dirname, 'contracts', 'CommunityTrust.sol');
-const mockAssetPath = path.resolve(__dirname, 'contracts', 'MockAsset.sol');
+const contractDir = path.resolve(__dirname, 'contracts');
+const sources = [
+    'CommunityTrust.sol',
+    'MockAsset.sol',
+    'PreciousMetalsOracle.sol',
+    'MockPriceFeed.sol',
+    'MockPyth.sol'
+];
 
-if (!fs.existsSync(trustPath) || !fs.existsSync(mockAssetPath)) {
-    console.error("Contract files not found!");
-    process.exit(1);
+const inputSources = {};
+for (const file of sources) {
+    const filePath = path.join(contractDir, file);
+    if (!fs.existsSync(filePath)) {
+        console.error(`Contract file not found: ${file}`);
+        process.exit(1);
+    }
+    inputSources[file] = { content: fs.readFileSync(filePath, 'utf8') };
 }
-
-const trustSource = fs.readFileSync(trustPath, 'utf8');
-const mockAssetSource = fs.readFileSync(mockAssetPath, 'utf8');
 
 const input = {
     language: 'Solidity',
-    sources: {
-        'CommunityTrust.sol': {
-            content: trustSource
-        },
-        'MockAsset.sol': {
-            content: mockAssetSource
-        }
-    },
+    sources: inputSources,
     settings: {
+        // Target Shanghai so artifacts run on Ganache 7.x (no Cancun opcodes such as MCOPY)
+        evmVersion: 'shanghai',
         outputSelection: {
             '*': {
                 '*': ['abi', 'evm.bytecode']
@@ -35,7 +38,7 @@ const input = {
     }
 };
 
-console.log("Compiling CommunityTrust.sol and MockAsset.sol... This might take a few seconds.");
+console.log(`Compiling ${sources.join(', ')}... This might take a few seconds.`);
 const output = JSON.parse(solc.compile(JSON.stringify(input)));
 
 let hasErrors = false;
@@ -55,29 +58,26 @@ if (hasErrors) {
     process.exit(1);
 }
 
-const communityTrust = output.contracts['CommunityTrust.sol']['CommunityTrust'];
-const communityTrustFactory = output.contracts['CommunityTrust.sol']['CommunityTrustFactory'];
-const mockAsset = output.contracts['MockAsset.sol']['MockAsset'];
+const artifacts = [
+    ['CommunityTrust.sol', 'CommunityTrust', 'CommunityTrust.json'],
+    ['CommunityTrust.sol', 'CommunityTrustFactory', 'CommunityTrustFactory.json'],
+    ['MockAsset.sol', 'MockAsset', 'MockAsset.json'],
+    ['PreciousMetalsOracle.sol', 'PreciousMetalsOracle', 'PreciousMetalsOracle.json'],
+    ['MockPriceFeed.sol', 'MockPriceFeed', 'MockPriceFeed.json'],
+    ['MockPyth.sol', 'MockPyth', 'MockPyth.json']
+];
 
-if (communityTrust && communityTrustFactory && mockAsset) {
-    fs.writeFileSync(path.resolve(__dirname, 'CommunityTrust.json'), JSON.stringify({
-        abi: communityTrust.abi,
-        bytecode: communityTrust.evm.bytecode.object
+for (const [source, contract, outFile] of artifacts) {
+    const compiled = output.contracts[source] && output.contracts[source][contract];
+    if (!compiled) {
+        console.error(`Failed to extract artifact for ${contract}.`);
+        process.exit(1);
+    }
+    fs.writeFileSync(path.resolve(__dirname, outFile), JSON.stringify({
+        abi: compiled.abi,
+        bytecode: compiled.evm.bytecode.object
     }, null, 2));
-
-    fs.writeFileSync(path.resolve(__dirname, 'CommunityTrustFactory.json'), JSON.stringify({
-        abi: communityTrustFactory.abi,
-        bytecode: communityTrustFactory.evm.bytecode.object
-    }, null, 2));
-
-    fs.writeFileSync(path.resolve(__dirname, 'MockAsset.json'), JSON.stringify({
-        abi: mockAsset.abi,
-        bytecode: mockAsset.evm.bytecode.object
-    }, null, 2));
-    
-    console.log("✅ Successfully compiled CommunityTrust.sol and MockAsset.sol!");
-    console.log("Saved compilation outputs to JSON files.");
-} else {
-    console.error("Failed to extract contract artifacts.");
-    process.exit(1);
 }
+
+console.log("✅ Successfully compiled CommunityTrust, MockAsset, PreciousMetalsOracle, and test mocks!");
+console.log("Saved compilation outputs to JSON files.");

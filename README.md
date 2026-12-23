@@ -89,6 +89,28 @@ Add this to your `claude_desktop_config.json`:
 12. **`sell_meme_coin(token_address, token_amount, max_slippage, min_output_amount)`**: Performs a sell transaction with on-chain bonding curve parameters verified pre-flight for slippage safety.
 13. **`execute_cross_chain_bridge(src_chain_id, src_token, dest_chain_id, dest_token, amount_raw, recipient)`**: Fetches cross-chain swap routing and transaction details, then builds, signs, and executes the bridging transaction directly on the source EVM chain.
 14. **`get_meme_price_chart(token_address, block_range)`**: Scans chronological buy/sell event logs on-chain and queries current pool reserves to reconstruct historical OHLC chart simulation data for any meme token.
+15. **`get_oracle_price(symbol, oracle_address)`**: Reads real-time `XAU/USD` (Gold) or `XAG/USD` (Silver) pricing from `PreciousMetalsOracle` (Chainlink/Pyth), a Chainlink feed, or Pyth.
+16. **`get_trust_reserve_valuation(trust_address, gold_token, silver_token, oracle_address)`**: Calculates the dynamic USD valuation of a Community Trust's tokenized gold/silver reserves using live oracle prices.
+
+---
+
+## 🏦 Precious Metals Oracle (XAU/USD & XAG/USD)
+
+`contracts/PreciousMetalsOracle.sol` is a Chainlink `AggregatorV3Interface` / Pyth `IPyth` pricing adapter for Community Trust gold and silver reserves. It normalizes prices to 18 decimals, enforces round completeness and freshness (`maxStaleness`), and exposes `getReserveValuationUsd(trust, goldToken, silverToken)`.
+
+Compile artifacts with `node compileTrust.cjs`, then deploy and configure via `web3_helper.py` (`deploy_precious_metals_oracle`, `configure_precious_metals_oracle`) or the MCP tools above. Default Chainlink XAU/USD and XAG/USD proxy addresses and Pyth feed IDs live in `constants.py` (`ORACLE_CONFIG`); override for your network via `.env`:
+
+```bash
+PRICE_ORACLE_ADDRESS=0x...       # Deployed PreciousMetalsOracle (takes precedence)
+XAU_USD_FEED=0x...               # Chainlink XAU/USD aggregator/proxy
+XAG_USD_FEED=0x...               # Chainlink XAG/USD aggregator/proxy
+PYTH_ADDRESS=0x...               # Pyth EVM contract (optional)
+CGOLD_ADDRESS=0x...              # Tokenized gold ERC-20 held by the trust
+CSILVER_ADDRESS=0x...            # Tokenized silver ERC-20 held by the trust
+ORACLE_MAX_STALENESS=3600        # Seconds before a feed is considered stale
+```
+
+The **🏦 Trust Bank — Live Precious Metals Reserves** tracker on `treasury.html` polls these prices directly from the configured oracle (or Chainlink feeds) and computes live USD reserve valuations; contract addresses can also be entered in the dashboard UI.
 
 ---
 
